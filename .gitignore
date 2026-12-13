@@ -1,0 +1,6 @@
+venv/
+.env
+data/
+rumors.json
+__pycache__/
+live_results.csv
