@@ -6,6 +6,10 @@ from sentence_transformers import SentenceTransformer, CrossEncoder, util
 
 from retriever import search_fact_checks, search_news, search_web
 
+# True  = a claim that no credible source reports gets marked FAKE (fewer UNVERIFIED)
+# False = such claims stay UNVERIFIED (safer for very fresh news)
+NO_SOURCE_MEANS_FAKE = True
+
 TRUSTED = {"reuters", "associated press", "apnews", "bbc", "thehindu", "the hindu", "pti",
            "ndtv", "indianexpress", "indian express", "hindustantimes", "hindustan times",
            "aljazeera", "al jazeera", "theguardian", "the guardian", "timesofindia"}
@@ -18,6 +22,11 @@ nli = CrossEncoder("cross-encoder/nli-deberta-v3-base")
 FALSE_WORDS = ["false", "fake", "misleading", "incorrect", "pants on fire", "hoax",
                "unproven", "satire", "no evidence", "unsubstantiated", "not true", "mostly false"]
 TRUE_WORDS = ["true", "correct", "accurate", "mostly true"]
+
+
+def is_trusted(source):
+    s = source.lower()
+    return any(t in s for t in TRUSTED)
 
 
 def clean_claim(text):
@@ -68,8 +77,7 @@ def analyze_evidence(claim, articles):
             continue
         probs = softmax(nli.predict([(a["text"], claim)])[0])
         contradiction, entailment, neutral = probs
-        src = a["source"].lower()
-        weight = 2.0 if any(t in src for t in TRUSTED) else 1.0
+        weight = 2.0 if is_trusted(a["source"]) else 1.0
         a.update(similarity=round(sim, 2), supports=round(float(entailment), 2),
                  contradicts=round(float(contradiction), 2))
         used.append(a)
@@ -81,11 +89,10 @@ def analyze_evidence(claim, articles):
     return used, float(np.average(net_scores, weights=weights))
 
 
-def build_why(verdict, checks, used):
+def build_why(verdict, checks, used, note=None):
     """2-3 plain-language lines explaining the verdict, built only from real evidence."""
     lines = []
 
-    # Line from professional fact-checks
     if checks:
         c = checks[0]
         rating = c["rating"].strip().rstrip(".")[:110]
@@ -96,7 +103,6 @@ def build_why(verdict, checks, used):
         else:
             lines.append(f"{c['publisher']} fact-checked a nearly identical claim and says: \"{rating}\".")
 
-    # Line from live news
     if used:
         sup = [a for a in used if a["supports"] > a["contradicts"] and a["supports"] > 0.3]
         con = [a for a in used if a["contradicts"] > a["supports"] and a["contradicts"] > 0.3]
@@ -112,8 +118,9 @@ def build_why(verdict, checks, used):
     if not checks and not used:
         lines.append("No professional fact-check or live news article matched this claim.")
 
-    # Closing line based on the verdict
-    if verdict == "Likely TRUE":
+    if note:
+        closing = note
+    elif verdict == "Likely TRUE":
         closing = ("Conclusion: credible sources report this, so it is marked REAL. "
                    "Open the links below to confirm.")
     elif verdict == "Likely FALSE":
@@ -129,11 +136,11 @@ def verify(claim):
     fs = style_score(claim)                # style uses the original wording
     claim = clean_claim(claim) or claim    # fact-checking uses the cleaned claim
 
-    # Fact-checks: keep only ones that are nearly the same claim (0.8 = strict)
+    # Fact-checks: keep only ones that are close to the claim (0.7)
     checks = search_fact_checks(claim)
     claim_emb = embedder.encode(claim, convert_to_tensor=True)
     checks = [c for c in checks
-              if util.cos_sim(claim_emb, embedder.encode(c["claim"], convert_to_tensor=True)).item() > 0.8]
+              if util.cos_sim(claim_emb, embedder.encode(c["claim"], convert_to_tensor=True)).item() > 0.7]
     fc_rating = rate_fact_checks(checks)
 
     # Live news evidence
@@ -141,23 +148,54 @@ def verify(claim):
     used, net = analyze_evidence(claim, articles)
 
     evidence_says_true = len(used) >= 2 and net > 0.2
+    strong = [a for a in used if a["similarity"] >= 0.6]
+    trusted_strong = [a for a in strong if is_trusted(a["source"])]
+    any_contradiction = any(a["contradicts"] > a["supports"] and a["contradicts"] > 0.3 for a in used)
+    min_net = 0.08 if len(used) >= 2 else 0.3
+    note = None
 
     if fc_rating is not None and not (fc_rating < 0 and evidence_says_true):
+        # 1. professional fact-check
         verdict = "Likely TRUE" if fc_rating > 0 else "Likely FALSE"
         confidence = min(0.5 + 0.1 * len(checks), 0.9)
         reason = "Matched an existing professional fact-check."
-    elif len(used) >= 2:
-        if net > 0.1:
-            verdict, reason = "Likely TRUE", "Multiple live news sources support this claim."
-        elif net < -0.1:
-            verdict, reason = "Likely FALSE", "Live news sources contradict this claim."
+
+    elif used and abs(net) > min_net:
+        # 2. live news clearly leans one way
+        if net > 0:
+            verdict, reason = "Likely TRUE", "Live news sources support this claim."
         else:
-            verdict, reason = "UNVERIFIED", "Sources found, but they neither clearly support nor contradict it."
+            verdict, reason = "Likely FALSE", "Live news sources contradict this claim."
         confidence = min(0.5 + abs(net) * 0.5, 0.95)
+        if len(used) == 1:
+            confidence = min(confidence, 0.65)
+
+    elif len(trusted_strong) >= 2 and not any_contradiction:
+        # 3. several credible outlets closely match the claim and none contradict it
+        verdict, confidence = "Likely TRUE", 0.6
+        reason = "Several credible outlets report this story and none contradict it."
+        note = ("Conclusion: several credible outlets report this and none contradict it, so it is "
+                "marked REAL. This is based on coverage, so open the links to confirm.")
+
+    elif used:
+        # 4. sources found but truly mixed
+        verdict, confidence = "UNVERIFIED", 0.5
+        reason = "Sources found, but they neither clearly support nor contradict it."
+
+    elif articles and NO_SOURCE_MEANS_FAKE:
+        # 5. searches worked, but nothing credible matches the claim
+        verdict, confidence = "Likely FALSE", 0.55
+        reason = "No fact-checker or credible news source reports this claim."
+        note = ("Conclusion: no fact-checker or credible outlet reports this, so it is marked FAKE. "
+                "If it is breaking news, check again later.")
+
     else:
+        # 6. searches returned nothing at all (possible API problem)
         verdict, confidence = "UNVERIFIED", 0.3
         reason = "Not enough live evidence found yet. This is common for very fresh news."
 
-    why = build_why(verdict, checks, used)
+    why = build_why(verdict, checks, used, note)
 
-    return {"verdict": verdict, "confidence": confidence, "reason": reason, "why": why, "style_fake_prob": fs, "fact_checks": checks, "evidence": used, "checked_claim": claim}
+    return {"verdict": verdict, "confidence": confidence, "reason": reason, "why": why,
+            "style_fake_prob": fs, "fact_checks": checks, "evidence": used,
+            "checked_claim": claim}
