@@ -263,6 +263,19 @@ button[data-baseweb="tab"] {font-size: 1.15rem !important;}
 .card .ctitle {font-size: 1.2rem;}
 .tile .num {font-size: 2.3rem;}
 .tile .txt, .badge, .pill {font-size: 1rem;}
+/* ----- hide Streamlit toolbar (Fork, GitHub, menu) ----- */
+[data-testid="stToolbar"],
+[data-testid="stAppToolbar"],
+[data-testid="stToolbarActions"],
+[data-testid="stAppDeployButton"],
+[data-testid="stDecoration"],
+.stAppDeployButton,
+.stDeployButton,
+[class*="viewerBadge"],
+[class*="ToolbarActions"] {
+    display: none !important;
+    visibility: hidden !important;
+}
 </style>
 """, unsafe_allow_html=True)
 
