@@ -276,6 +276,16 @@ button[data-baseweb="tab"] {font-size: 1.15rem !important;}
     display: none !important;
     visibility: hidden !important;
 }
+/* ----- hide bottom-right viewer badge (avatar + Hosted with Streamlit) ----- */
+[class*="viewerBadge"],
+[class*="_profileContainer_"],
+[class*="_profilePreview_"],
+[class*="_viewerBadge_"],
+[data-testid="appCreatorAvatar"],
+[data-testid="stBottomBlockContainer"] a[href*="streamlit.io"] {
+    display: none !important;
+    visibility: hidden !important;
+}
 </style>
 """, unsafe_allow_html=True)
 
