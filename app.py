@@ -464,3 +464,31 @@ with tab_browse:
 
 with tab_submit:
     render_submit()
+import streamlit.components.v1 as components
+
+components.html("""
+<script>
+(function () {
+  function hideBadge() {
+    var docs = [];
+    try { docs.push(window.parent.document); } catch (e) {}
+    try { docs.push(window.parent.parent.document); } catch (e) {}
+    docs.forEach(function (d) {
+      var sel = '[class*="_profilePreview_"], [class*="_profileImage_"], [class*="_viewerBadge_"]';
+      d.querySelectorAll(sel).forEach(function (el) {
+        var node = el;
+        // climb to the fixed-position box that holds the badge and hide that whole box
+        for (var i = 0; i < 6 && node && node !== d.body; i++) {
+          if (window.getComputedStyle(node).position === 'fixed') break;
+          node = node.parentElement;
+        }
+        if (node && node !== d.body) { node.style.display = 'none'; }
+        else { el.style.display = 'none'; }
+      });
+    });
+  }
+  hideBadge();
+  setInterval(hideBadge, 1000);
+})();
+</script>
+""", height=0)
