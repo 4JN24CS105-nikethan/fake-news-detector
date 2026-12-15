@@ -31,7 +31,62 @@ DEBUNK = re.compile(
     r"scams?|fraud\w*|not true|doctored|fabricated|fact\s?check|warns? (?:against|job seekers))\b",
     re.I)
 NEGATION = re.compile(r"\b(not|no|never|cannot|without|denied|denies)\b|n't", re.I)
+HEDGE = re.compile(
+    r"\?|\b(rumou?rs?|speculation|speculates?|could|might|likely|linked to|reportedly|"
+    r"in talks|eyes|eyeing|considering|set to)\b", re.I)
 
+# short name -> full name, so "CSK" and "Chennai Super Kings" count as the same thing
+ALIASES = {
+    "csk": "chennai super kings", "mi": "mumbai indians", "rcb": "royal challengers",
+    "kkr": "kolkata knight riders", "srh": "sunrisers hyderabad", "pbks": "punjab kings",
+    "dc": "delhi capitals", "rr": "rajasthan royals", "lsg": "lucknow super giants",
+    "gt": "gujarat titans", "sl": "sri lanka", "us": "united states",
+    "uk": "united kingdom", "un": "united nations", "pm": "prime minister",
+}
+_ENT_SKIP = {"the", "a", "an", "and", "or", "but", "of", "in", "on", "at", "to", "for", "with",
+             "by", "from", "as", "is", "was", "were", "be", "been", "has", "have", "had"}
+
+
+def _alias(text):
+    for short, full in ALIASES.items():
+        text = re.sub(r"\b" + re.escape(full) + r"\b", short.upper(), text, flags=re.I)
+    return text
+
+
+def _norm(text):
+    """Lowercase text with aliases applied and commas removed from numbers."""
+    return re.sub(r"(?<=\d),(?=\d)", "", _alias(text)).lower()
+
+
+def key_entities(claim):
+    """Names, acronyms and numbers that an article must mention to support the claim."""
+    toks = re.findall(r"\d[\d,\.]*\d|\d|[A-Za-z][A-Za-z0-9'\-]*", _alias(claim))
+    ents = []
+    for i, w in enumerate(toks):
+        if w.lower() in _ENT_SKIP:
+            continue
+        is_num = w[0].isdigit()
+        is_acr = w.isupper() and len(w) >= 2
+        is_cap = w[0].isupper() and i > 0          # capitalized in the middle of a sentence
+        if is_num or is_acr or is_cap:
+            ents.append((w, is_num or is_acr))
+    words = [w for w in toks if w.lower() not in _ENT_SKIP and not w[0].isdigit()]
+    long_words = [w for w in words if len(w) > 3]
+    lower_long = [w for w in long_words if w[0].islower()]
+    if len(words) >= 6 and len(lower_long) <= 1:   # Title Case claim: keep only acronyms and numbers
+        ents = [e for e in ents if e[1]]
+    return list(dict.fromkeys(e[0] for e in ents))
+
+
+def _has_entity(ent, ntext):
+    e = ent.lower().replace(",", "")
+    if not e:
+        return True
+    if e[0].isdigit():
+        return re.search(r"(?<!\d)" + re.escape(e) + r"(?!\d)", ntext) is not None
+    if len(e) <= 3:
+        return re.search(r"\b" + re.escape(e) + r"\b", ntext) is not None
+    return re.search(r"\b" + re.escape(e[:max(5, len(e) - 2)]), ntext) is not None
 style_model = joblib.load("style_model.joblib")
 embedder = SentenceTransformer("all-MiniLM-L6-v2")
 nli = CrossEncoder("cross-encoder/nli-deberta-v3-base")
@@ -104,6 +159,8 @@ def analyze_evidence(claim, articles):
     year_pat = r"\b(?:19|20)\d{2}\b"
     claim_years = set(re.findall(year_pat, claim))
     claim_says_fake = bool(DEBUNK.search(claim) or NEGATION.search(claim))
+    claim_hedged = bool(HEDGE.search(claim))
+    entities = key_entities(claim)
 
     claim_emb = embedder.encode(claim, convert_to_tensor=True)
     art_emb = embedder.encode([a["text"] for a in articles], convert_to_tensor=True)
@@ -146,6 +203,18 @@ def analyze_evidence(claim, articles):
             elif not (claim_years & title_years):
                 con = 0.0                      # a contradiction must name the same year
 
+        # detail check: an article that misses a name or number from the claim cannot clearly support it
+        ntext = _norm(a["title"] + " " + a["text"])
+        missing = [e for e in entities if not _has_entity(e, ntext)]
+        if missing and ent > 0.45:
+            ent = 0.45
+            a["entity_mismatch"] = missing
+
+        # hedge check: a question or rumour headline does not clearly support a definite claim
+        if has_title and not claim_hedged and HEDGE.search(a["title"]) and ent > 0.4:
+            ent = 0.4
+            a["hedged"] = True
+
         # debunk awareness: a headline that calls the story fake counts against the claim
         if (not claim_says_fake and has_title and DEBUNK.search(a["title"])
                 and max(sim, tsim) >= 0.5):
@@ -162,7 +231,6 @@ def analyze_evidence(claim, articles):
     if not used:
         return [], 0.0
     return used, float(np.average(net_scores, weights=weights))
-
 
 def build_why(verdict, checks, used, note=None):
     """2-3 plain-language lines explaining the verdict, built only from real evidence."""
