@@ -286,6 +286,13 @@ button[data-baseweb="tab"] {font-size: 1.15rem !important;}
     display: none !important;
     visibility: hidden !important;
 }
+/* ----- hide heading link icons ----- */
+[data-testid="stHeaderActionElements"],
+[data-testid="stHeadingActionElements"],
+.stHeadingActionElements,
+h1 a.anchor-link, h2 a.anchor-link, h3 a.anchor-link, h4 a.anchor-link {
+    display: none !important;
+}
 </style>
 """, unsafe_allow_html=True)
 
