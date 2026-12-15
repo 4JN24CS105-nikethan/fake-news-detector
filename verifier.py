@@ -16,7 +16,9 @@ NO_SOURCE_MEANS_FAKE = True
 TRUSTED = {"reuters", "associated press", "apnews", "bbc", "thehindu", "the hindu", "pti",
            "ndtv", "indianexpress", "indian express", "hindustantimes", "hindustan times",
            "aljazeera", "al jazeera", "theguardian", "the guardian", "timesofindia",
-           "pib.gov.in", "economictimes", "livemint", "deccanherald"}
+           "pib.gov.in", "economictimes", "livemint", "deccanherald",
+           "outlookindia", "icc-cricket", "espn", "firstpost", "news18", "indiatoday",
+           "cricbuzz", "gulfnews"}
 
 style_model = joblib.load("style_model.joblib")
 embedder = SentenceTransformer("all-MiniLM-L6-v2")
@@ -115,6 +117,7 @@ def analyze_evidence(claim, articles):
     if not used:
         return [], 0.0
     return used, float(np.average(net_scores, weights=weights))
+
 
 def build_why(verdict, checks, used, note=None):
     """2-3 plain-language lines explaining the verdict, built only from real evidence."""
@@ -217,12 +220,15 @@ def verify(claim):
         reason = "Several credible outlets report this story and none contradict it."
         note = ("Conclusion: several credible outlets report this and none contradict it, so it is "
                 "marked REAL. This is based on coverage, so open the links to confirm.")
-        elif len(same_story) >= 2 and best_con < 0.3:
+
+    elif len(same_story) >= 2 and best_con < 0.3:
         # 5b. several different outlets published a headline matching the claim
         verdict, confidence = "Likely TRUE", 0.7
         reason = "Several outlets published a headline matching this claim."
         note = ("Conclusion: several news outlets published a headline matching this claim and none "
-                "contradict it, so it is marked REAL. This is based on coverage, so open the links to confirm.")
+                "contradict it, so it is marked REAL. This is based on coverage, so open the links "
+                "to confirm.")
+
     elif used:
         # 6. sources found but truly mixed
         verdict, confidence = "UNVERIFIED", 0.5
