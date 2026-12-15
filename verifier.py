@@ -177,12 +177,22 @@ def verify(claim):
     articles = search_news(claim) + search_web(claim)
     used, net = analyze_evidence(claim, articles)
 
+    def is_live_page(a):
+        return bool(re.search(r"live (score|updates|blog|stream)|\blive:", a["title"], re.I))
+
     best_sup = max((a["supports"] for a in used), default=0.0)
     best_con = max((a["contradicts"] for a in used), default=0.0)
     evidence_says_true = len(used) >= 2 and net > 0.2
     strong = [a for a in used if a["similarity"] >= 0.6]
     trusted_strong = [a for a in strong if is_trusted(a["source"])]
     same_story = {a["source"].lower() for a in used if a.get("title_sim", 0) >= 0.85}
+
+    # different outlets that clearly contradict the claim (strict: high score, relevant, not a live blog)
+    con_sources = {a["source"].lower() for a in used
+                   if a["contradicts"] >= 0.8 and a["contradicts"] > a["supports"]
+                   and a["similarity"] >= 0.5 and not is_live_page(a)}
+    n_con = len(con_sources)
+
     min_net = 0.08 if len(used) >= 2 else 0.3
     note = None
 
@@ -192,24 +202,28 @@ def verify(claim):
         confidence = min(0.5 + 0.1 * len(checks), 0.9)
         reason = "Matched an existing professional fact-check."
 
-    elif used and best_con >= 0.6 and best_con > best_sup:
-        # 2. at least one source clearly contradicts the claim
-        verdict, reason = "Likely FALSE", "A live news source clearly contradicts this claim."
-        confidence = min(0.5 + 0.4 * best_con, 0.9)
+    elif n_con >= 2 and best_sup < 0.3:
+        # 2. at least two different outlets clearly contradict the claim and nothing supports it
+        verdict, reason = "Likely FALSE", "Several live news sources contradict this claim."
+        confidence = min(0.5 + 0.1 * n_con + 0.2 * best_con, 0.9)
 
     elif used and best_sup >= 0.6 and best_con < 0.3:
-        # 3. at least one source clearly supports the claim and none contradict it
+        # 3. a source clearly supports the claim and none contradict it
         verdict, reason = "Likely TRUE", "A live news source clearly supports this claim."
         confidence = min(0.5 + 0.4 * best_sup, 0.9)
         if len(used) == 1:
             confidence = min(confidence, 0.75)
 
-    elif used and abs(net) > min_net:
-        # 4. live news leans one way overall
-        if net > 0:
-            verdict, reason = "Likely TRUE", "Live news sources support this claim."
-        else:
-            verdict, reason = "Likely FALSE", "Live news sources contradict this claim."
+    elif used and best_sup >= 0.5 and best_con >= 0.5:
+        # 3b. sources disagree: do not guess
+        verdict, confidence = "UNVERIFIED", 0.4
+        reason = "Sources disagree: some support this claim and some contradict it."
+        note = ("Conclusion: live sources disagree about this claim, so it is marked UNVERIFIED "
+                "instead of guessing. Open the links to read the sources yourself.")
+
+    elif used and net > min_net:
+        # 4. live news leans towards supporting the claim
+        verdict, reason = "Likely TRUE", "Live news sources support this claim."
         confidence = min(0.5 + abs(net) * 0.5, 0.95)
         if len(used) == 1:
             confidence = min(confidence, 0.65)
@@ -230,7 +244,7 @@ def verify(claim):
                 "to confirm.")
 
     elif used:
-        # 6. sources found but truly mixed
+        # 6. sources found but mixed or weak
         verdict, confidence = "UNVERIFIED", 0.5
         reason = "Sources found, but they neither clearly support nor contradict it."
 
