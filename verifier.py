@@ -84,25 +84,30 @@ def analyze_evidence(claim, articles):
 
     claim_emb = embedder.encode(claim, convert_to_tensor=True)
     art_emb = embedder.encode([a["text"] for a in articles], convert_to_tensor=True)
+    title_emb = embedder.encode([a["title"] for a in articles], convert_to_tensor=True)
     sims = util.cos_sim(claim_emb, art_emb)[0].tolist()
+    t_sims = util.cos_sim(claim_emb, title_emb)[0].tolist()
 
-    # keep the 8 most relevant articles
-    ranked = sorted(zip(articles, sims), key=lambda x: x[1], reverse=True)
-    ranked = [(a, s) for a, s in ranked if s >= 0.25][:8]
+    # keep the 8 most relevant articles (by body or by headline)
+    ranked = sorted(zip(articles, sims, t_sims), key=lambda x: max(x[1], x[2]), reverse=True)
+    ranked = [(a, s, ts) for a, s, ts in ranked if max(s, ts) >= 0.25][:8]
 
     used, net_scores, weights = [], [], []
-    for a, sim in ranked:
-        # judge the 2 sentences of the article that are closest to the claim
+    for a, sim, tsim in ranked:
+        # judge the 2 article sentences closest to the claim, plus the headline itself
         sents = _sentences(a["text"]) or [a["text"]]
         s_emb = embedder.encode(sents, convert_to_tensor=True)
         s_sims = util.cos_sim(claim_emb, s_emb)[0]
         top = s_sims.argsort(descending=True)[:2].tolist()
         pairs = [(sents[i], claim) for i in top]
+        if a["title"].strip():
+            pairs.append((a["title"], claim))
         probs = softmax(nli.predict(pairs), axis=1)
         ent = float(probs[:, 1].max())
         con = float(probs[:, 0].max())
 
-        a.update(similarity=round(sim, 2), supports=round(ent, 2), contradicts=round(con, 2))
+        a.update(similarity=round(max(sim, tsim), 2), title_sim=round(tsim, 2),
+                 supports=round(ent, 2), contradicts=round(con, 2))
         used.append(a)
         net_scores.append(ent - con)
         weights.append(2.0 if is_trusted(a["source"]) else 1.0)
@@ -110,7 +115,6 @@ def analyze_evidence(claim, articles):
     if not used:
         return [], 0.0
     return used, float(np.average(net_scores, weights=weights))
-
 
 def build_why(verdict, checks, used, note=None):
     """2-3 plain-language lines explaining the verdict, built only from real evidence."""
@@ -175,6 +179,7 @@ def verify(claim):
     evidence_says_true = len(used) >= 2 and net > 0.2
     strong = [a for a in used if a["similarity"] >= 0.6]
     trusted_strong = [a for a in strong if is_trusted(a["source"])]
+    same_story = {a["source"].lower() for a in used if a.get("title_sim", 0) >= 0.85}
     min_net = 0.08 if len(used) >= 2 else 0.3
     note = None
 
@@ -212,7 +217,12 @@ def verify(claim):
         reason = "Several credible outlets report this story and none contradict it."
         note = ("Conclusion: several credible outlets report this and none contradict it, so it is "
                 "marked REAL. This is based on coverage, so open the links to confirm.")
-
+        elif len(same_story) >= 2 and best_con < 0.3:
+        # 5b. several different outlets published a headline matching the claim
+        verdict, confidence = "Likely TRUE", 0.7
+        reason = "Several outlets published a headline matching this claim."
+        note = ("Conclusion: several news outlets published a headline matching this claim and none "
+                "contradict it, so it is marked REAL. This is based on coverage, so open the links to confirm.")
     elif used:
         # 6. sources found but truly mixed
         verdict, confidence = "UNVERIFIED", 0.5

@@ -12,4 +12,5 @@ print("GNews returned:", len(n), "| Tavily returned:", len(w))
 used, net = analyze_evidence(c, n + w)
 print("Kept after relevance filter:", len(used), "| net score:", round(net, 2))
 for a in used:
-    print("-", a["source"], "|", a["title"][:70])
+    print(f'{a["source"][:22]:22} sim={a["similarity"]} title_sim={a.get("title_sim")} '
+          f'supports={a["supports"]} contradicts={a["contradicts"]} | {a["title"][:50]}')
