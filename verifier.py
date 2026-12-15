@@ -84,6 +84,9 @@ def analyze_evidence(claim, articles):
     if not articles:
         return [], 0.0
 
+    year_pat = r"\b(?:19|20)\d{2}\b"
+    claim_years = set(re.findall(year_pat, claim))
+
     claim_emb = embedder.encode(claim, convert_to_tensor=True)
     art_emb = embedder.encode([a["text"] for a in articles], convert_to_tensor=True)
     title_emb = embedder.encode([a["title"] for a in articles], convert_to_tensor=True)
@@ -114,6 +117,16 @@ def analyze_evidence(claim, articles):
             con = float(probs[-1, 0])
         else:
             con = float(body[:, 0].max())
+
+        # year awareness: only compare articles about the same year as the claim
+        if claim_years:
+            title_years = set(re.findall(year_pat, a["title"]))
+            all_years = title_years | set(re.findall(year_pat, a["text"]))
+            if all_years and not (claim_years & all_years):
+                ent, con = 0.0, 0.0            # article is about a different year
+                a["other_year"] = True
+            elif not (claim_years & title_years):
+                con = 0.0                      # a contradiction must name the same year
 
         a.update(similarity=round(max(sim, tsim), 2), title_sim=round(tsim, 2),
                  supports=round(ent, 2), contradicts=round(con, 2))
