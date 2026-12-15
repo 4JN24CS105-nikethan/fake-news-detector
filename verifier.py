@@ -20,6 +20,18 @@ TRUSTED = {"reuters", "associated press", "apnews", "bbc", "thehindu", "the hind
            "outlookindia", "icc-cricket", "espn", "firstpost", "news18", "indiatoday",
            "cricbuzz", "gulfnews"}
 
+# sites that publish fact-checks
+FACT_DOMAINS = ("factly", "newschecker", "boomlive", "altnews", "factcheck", "vishvasnews",
+                "pib.gov.in", "thequint", "logically", "fullfact", "snopes", "politifact",
+                "digitaleye", "fact-check", "newsmeter", "thip.media")
+
+# words that make a headline a debunk ("fake notice", "army debunks ...", "PIB warns ...")
+DEBUNK = re.compile(
+    r"\b(fake|hoax|false|debunk\w*|misleading|fact[- ]?check\w*|no truth|baseless|rumou?rs?|"
+    r"scams?|fraud\w*|not true|doctored|fabricated|fact\s?check|warns? (?:against|job seekers))\b",
+    re.I)
+NEGATION = re.compile(r"\b(not|no|never|cannot|without|denied|denies)\b|n't", re.I)
+
 style_model = joblib.load("style_model.joblib")
 embedder = SentenceTransformer("all-MiniLM-L6-v2")
 nli = CrossEncoder("cross-encoder/nli-deberta-v3-base")
@@ -33,6 +45,11 @@ TRUE_WORDS = ["true", "correct", "accurate", "mostly true"]
 def is_trusted(source):
     s = source.lower()
     return any(t in s for t in TRUSTED)
+
+
+def is_factchecker(source):
+    s = source.lower()
+    return any(d in s for d in FACT_DOMAINS)
 
 
 def looks_fresh(claim):
@@ -86,6 +103,7 @@ def analyze_evidence(claim, articles):
 
     year_pat = r"\b(?:19|20)\d{2}\b"
     claim_years = set(re.findall(year_pat, claim))
+    claim_says_fake = bool(DEBUNK.search(claim) or NEGATION.search(claim))
 
     claim_emb = embedder.encode(claim, convert_to_tensor=True)
     art_emb = embedder.encode([a["text"] for a in articles], convert_to_tensor=True)
@@ -128,6 +146,13 @@ def analyze_evidence(claim, articles):
             elif not (claim_years & title_years):
                 con = 0.0                      # a contradiction must name the same year
 
+        # debunk awareness: a headline that calls the story fake counts against the claim
+        if (not claim_says_fake and has_title and DEBUNK.search(a["title"])
+                and max(sim, tsim) >= 0.5):
+            con = max(con, ent, 0.8)
+            ent = 0.0
+            a["debunk"] = True
+
         a.update(similarity=round(max(sim, tsim), 2), title_sim=round(tsim, 2),
                  supports=round(ent, 2), contradicts=round(con, 2))
         used.append(a)
@@ -137,6 +162,7 @@ def analyze_evidence(claim, articles):
     if not used:
         return [], 0.0
     return used, float(np.average(net_scores, weights=weights))
+
 
 def build_why(verdict, checks, used, note=None):
     """2-3 plain-language lines explaining the verdict, built only from real evidence."""
@@ -159,7 +185,7 @@ def build_why(verdict, checks, used, note=None):
         if sup:
             lines.append(f"{len(sup)} live news article(s) from {names(sup)} back up this claim.")
         if con:
-            lines.append(f"{len(con)} live news article(s) from {names(con)} contradict this claim.")
+            lines.append(f"{len(con)} live news article(s) from {names(con)} contradict or debunk this claim.")
         if not sup and not con:
             lines.append(f"{len(used)} related article(s) were found, but they only mention the topic "
                          "without clearly confirming or denying the claim.")
@@ -199,11 +225,17 @@ def verify(claim):
     def is_live_page(a):
         return bool(re.search(r"live (score|updates|blog|stream)|\blive:", a["title"], re.I))
 
+    claim_says_fake = bool(DEBUNK.search(claim) or NEGATION.search(claim))
     best_sup = max((a["supports"] for a in used), default=0.0)
     evidence_says_true = len(used) >= 2 and net > 0.2
     strong = [a for a in used if a["similarity"] >= 0.6]
     trusted_strong = [a for a in strong if is_trusted(a["source"])]
     same_story = {a["source"].lower() for a in used if a.get("title_sim", 0) >= 0.85}
+
+    # outlets whose headline debunks the story, and fact-checking sites among them
+    debunkers = {a["source"].lower() for a in used
+                 if a.get("debunk") and not is_live_page(a)}
+    fc_debunkers = {s for s in debunkers if is_factchecker(s)}
 
     # different outlets whose HEADLINE contradicts the claim (live blogs never count)
     con_sources = {a["source"].lower() for a in used
@@ -219,6 +251,14 @@ def verify(claim):
         verdict = "Likely TRUE" if fc_rating > 0 else "Likely FALSE"
         confidence = min(0.5 + 0.1 * len(checks), 0.9)
         reason = "Matched an existing professional fact-check."
+
+    elif not claim_says_fake and (len(debunkers) >= 2 or fc_debunkers):
+        # 1b. headlines (or a fact-checking site) call this story fake or debunked
+        verdict = "Likely FALSE"
+        confidence = min(0.55 + 0.1 * len(debunkers) + (0.1 if fc_debunkers else 0), 0.9)
+        reason = "Fact-checkers and news outlets describe this claim as fake or debunked."
+        note = ("Conclusion: several sources, including fact-checkers or official warnings, describe "
+                "this as fake or debunked, so it is marked FAKE.")
 
     elif n_con >= 2 and best_sup < 0.3:
         # 2. at least two different outlets contradict the claim and nothing supports it
