@@ -32,6 +32,35 @@ DEBUNK = re.compile(
     re.I)
 NEGATION = re.compile(r"\b(not|no|never|cannot|without|denied|denies)\b|n't", re.I)
 
+# ---- entity matching ---------------------------------------------------------------------
+# Names that mean the same thing. Add more groups here whenever you see a miss.
+ALIAS_GROUPS = [
+    {"csk", "chennai super kings", "chennai"},
+    {"mi", "mumbai indians", "mumbai"},
+    {"rcb", "royal challengers bengaluru", "royal challengers bangalore", "bengaluru", "bangalore"},
+    {"kkr", "kolkata knight riders", "kolkata"},
+    {"dc", "delhi capitals", "delhi"},
+    {"pbks", "punjab kings", "kxip", "kings xi punjab", "punjab"},
+    {"rr", "rajasthan royals", "rajasthan"},
+    {"srh", "sunrisers hyderabad", "sunrisers", "hyderabad"},
+    {"gt", "gujarat titans", "gujarat"},
+    {"lsg", "lucknow super giants", "lucknow"},
+    {"ipl", "indian premier league"},
+    {"bjp", "bharatiya janata party"},
+    {"inc", "indian national congress", "congress"},
+    {"rbi", "reserve bank of india"},
+    {"isro", "indian space research organisation", "indian space research organization"},
+    {"bcci", "board of control for cricket in india"},
+    {"icc", "international cricket council"},
+]
+_ALIAS = {name: group for group in ALIAS_GROUPS for name in group}
+
+# capitalised words that start a sentence but are not names
+CAP_STOP = {"the", "a", "an", "in", "on", "at", "is", "was", "were", "are", "has", "have", "had",
+            "will", "this", "that", "it", "he", "she", "they", "we", "breaking", "report",
+            "reports", "reportedly", "according", "after", "before", "as", "by", "for", "of",
+            "to", "and", "but", "or", "if", "when", "why", "how", "what", "who", "new"}
+
 style_model = joblib.load("style_model.joblib")
 embedder = SentenceTransformer("all-MiniLM-L6-v2")
 nli = CrossEncoder("cross-encoder/nli-deberta-v3-base")
@@ -84,6 +113,40 @@ def rate_fact_checks(checks):
     return (sum(votes) / len(votes)) if votes else None
 
 
+def key_terms(text):
+    """Names in the claim: runs of capitalised words (Hardik Pandya, CSK, IPL, ...)."""
+    terms = []
+    for m in re.finditer(r"\b[A-Z][A-Za-z]*(?:\s+[A-Z][A-Za-z]*)*\b", text):
+        words = m.group(0).split()
+        while words and words[0].lower() in CAP_STOP:   # drop "The", "After", ...
+            words.pop(0)
+        if words:
+            terms.append(" ".join(words).lower())
+    return list(dict.fromkeys(terms))
+
+
+def term_present(term, text_low):
+    """Is this name (or an alias of it) in the text?"""
+    options = _ALIAS.get(term, {term})
+    for o in options:
+        if re.search(r"\b" + re.escape(o) + r"\b", text_low):
+            return True
+    # multi-word names (people): accept the last word, e.g. "Pandya" for "Hardik Pandya"
+    if term not in _ALIAS and " " in term:
+        last = term.split()[-1]
+        return len(last) >= 4 and re.search(r"\b" + re.escape(last) + r"\b", text_low) is not None
+    return False
+
+
+def term_coverage(terms, evidence_text):
+    """Fraction of the claim's names found in the evidence text, plus the missing ones."""
+    if not terms:
+        return 1.0, []
+    low = evidence_text.lower()
+    missing = [t for t in terms if not term_present(t, low)]
+    return 1 - len(missing) / len(terms), missing
+
+
 def _sentences(text):
     parts = re.split(r"(?<=[.!?])\s+|\n+", text)
     return [p.strip() for p in parts if len(p.strip()) > 25][:12]
@@ -103,6 +166,7 @@ def analyze_evidence(claim, articles):
 
     year_pat = r"\b(?:19|20)\d{2}\b"
     claim_years = set(re.findall(year_pat, claim))
+    claim_terms = key_terms(claim)
     claim_says_fake = bool(DEBUNK.search(claim) or NEGATION.search(claim))
 
     claim_emb = embedder.encode(claim, convert_to_tensor=True)
@@ -135,6 +199,16 @@ def analyze_evidence(claim, articles):
             con = float(probs[-1, 0])
         else:
             con = float(body[:, 0].max())
+
+        # entity awareness: the NLI model is easily fooled when one name is swapped
+        # ("traded to Punjab" vs "traded to CSK"). If the text we judged leaves out
+        # names the claim mentions, its support is cut down sharply.
+        evidence_text = a["title"] + " " + " ".join(sents[i] for i in top)
+        coverage, missing = term_coverage(claim_terms, evidence_text)
+        a.pop("missing_terms", None)           # reset in case this article dict is reused
+        if missing:
+            ent *= coverage ** 4
+            a["missing_terms"] = missing
 
         # year awareness: only compare articles about the same year as the claim
         if claim_years:
@@ -228,9 +302,12 @@ def verify(claim):
     claim_says_fake = bool(DEBUNK.search(claim) or NEGATION.search(claim))
     best_sup = max((a["supports"] for a in used), default=0.0)
     evidence_says_true = len(used) >= 2 and net > 0.2
-    strong = [a for a in used if a["similarity"] >= 0.6]
+    # articles that leave out names from the claim (wrong team, wrong person...) never count
+    # as "strong" or "same story" matches
+    strong = [a for a in used if a["similarity"] >= 0.6 and not a.get("missing_terms")]
     trusted_strong = [a for a in strong if is_trusted(a["source"])]
-    same_story = {a["source"].lower() for a in used if a.get("title_sim", 0) >= 0.85}
+    same_story = {a["source"].lower() for a in used
+                  if a.get("title_sim", 0) >= 0.85 and not a.get("missing_terms")}
 
     # outlets whose headline debunks the story, and fact-checking sites among them
     debunkers = {a["source"].lower() for a in used
