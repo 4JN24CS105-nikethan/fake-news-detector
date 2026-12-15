@@ -1,4 +1,6 @@
 import re
+from datetime import datetime
+
 import joblib
 import numpy as np
 from scipy.special import softmax
@@ -7,12 +9,14 @@ from sentence_transformers import SentenceTransformer, CrossEncoder, util
 from retriever import search_fact_checks, search_news, search_web
 
 # True  = a claim that no credible source reports gets marked FAKE (fewer UNVERIFIED)
-# False = such claims stay UNVERIFIED (safer for very fresh news)
+#         (never applied to "today / breaking / this year" claims, which may be too fresh)
+# False = such claims stay UNVERIFIED
 NO_SOURCE_MEANS_FAKE = True
 
 TRUSTED = {"reuters", "associated press", "apnews", "bbc", "thehindu", "the hindu", "pti",
            "ndtv", "indianexpress", "indian express", "hindustantimes", "hindustan times",
-           "aljazeera", "al jazeera", "theguardian", "the guardian", "timesofindia"}
+           "aljazeera", "al jazeera", "theguardian", "the guardian", "timesofindia",
+           "pib.gov.in", "economictimes", "livemint", "deccanherald"}
 
 style_model = joblib.load("style_model.joblib")
 embedder = SentenceTransformer("all-MiniLM-L6-v2")
@@ -27,6 +31,12 @@ TRUE_WORDS = ["true", "correct", "accurate", "mostly true"]
 def is_trusted(source):
     s = source.lower()
     return any(t in s for t in TRUSTED)
+
+
+def looks_fresh(claim):
+    pattern = (r"\b(today|tonight|yesterday|this (?:week|month|morning|evening)|breaking|just now|"
+               + str(datetime.now().year) + r")\b")
+    return bool(re.search(pattern, claim, re.I))
 
 
 def clean_claim(text):
@@ -55,6 +65,11 @@ def rate_fact_checks(checks):
     return (sum(votes) / len(votes)) if votes else None
 
 
+def _sentences(text):
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text)
+    return [p.strip() for p in parts if len(p.strip()) > 25][:12]
+
+
 def analyze_evidence(claim, articles):
     # remove duplicate headlines (syndicated copies of one story)
     seen, unique = set(), []
@@ -71,18 +86,26 @@ def analyze_evidence(claim, articles):
     art_emb = embedder.encode([a["text"] for a in articles], convert_to_tensor=True)
     sims = util.cos_sim(claim_emb, art_emb)[0].tolist()
 
+    # keep the 8 most relevant articles
+    ranked = sorted(zip(articles, sims), key=lambda x: x[1], reverse=True)
+    ranked = [(a, s) for a, s in ranked if s >= 0.25][:8]
+
     used, net_scores, weights = [], [], []
-    for a, sim in zip(articles, sims):
-        if sim < 0.25:                      # not relevant, skip
-            continue
-        probs = softmax(nli.predict([(a["text"], claim)])[0])
-        contradiction, entailment, neutral = probs
-        weight = 2.0 if is_trusted(a["source"]) else 1.0
-        a.update(similarity=round(sim, 2), supports=round(float(entailment), 2),
-                 contradicts=round(float(contradiction), 2))
+    for a, sim in ranked:
+        # judge the 2 sentences of the article that are closest to the claim
+        sents = _sentences(a["text"]) or [a["text"]]
+        s_emb = embedder.encode(sents, convert_to_tensor=True)
+        s_sims = util.cos_sim(claim_emb, s_emb)[0]
+        top = s_sims.argsort(descending=True)[:2].tolist()
+        pairs = [(sents[i], claim) for i in top]
+        probs = softmax(nli.predict(pairs), axis=1)
+        ent = float(probs[:, 1].max())
+        con = float(probs[:, 0].max())
+
+        a.update(similarity=round(sim, 2), supports=round(ent, 2), contradicts=round(con, 2))
         used.append(a)
-        net_scores.append(float(entailment - contradiction))
-        weights.append(weight)
+        net_scores.append(ent - con)
+        weights.append(2.0 if is_trusted(a["source"]) else 1.0)
 
     if not used:
         return [], 0.0
@@ -147,10 +170,11 @@ def verify(claim):
     articles = search_news(claim) + search_web(claim)
     used, net = analyze_evidence(claim, articles)
 
+    best_sup = max((a["supports"] for a in used), default=0.0)
+    best_con = max((a["contradicts"] for a in used), default=0.0)
     evidence_says_true = len(used) >= 2 and net > 0.2
     strong = [a for a in used if a["similarity"] >= 0.6]
     trusted_strong = [a for a in strong if is_trusted(a["source"])]
-    any_contradiction = any(a["contradicts"] > a["supports"] and a["contradicts"] > 0.3 for a in used)
     min_net = 0.08 if len(used) >= 2 else 0.3
     note = None
 
@@ -160,8 +184,20 @@ def verify(claim):
         confidence = min(0.5 + 0.1 * len(checks), 0.9)
         reason = "Matched an existing professional fact-check."
 
+    elif used and best_con >= 0.6 and best_con > best_sup:
+        # 2. at least one source clearly contradicts the claim
+        verdict, reason = "Likely FALSE", "A live news source clearly contradicts this claim."
+        confidence = min(0.5 + 0.4 * best_con, 0.9)
+
+    elif used and best_sup >= 0.6 and best_con < 0.3:
+        # 3. at least one source clearly supports the claim and none contradict it
+        verdict, reason = "Likely TRUE", "A live news source clearly supports this claim."
+        confidence = min(0.5 + 0.4 * best_sup, 0.9)
+        if len(used) == 1:
+            confidence = min(confidence, 0.75)
+
     elif used and abs(net) > min_net:
-        # 2. live news clearly leans one way
+        # 4. live news leans one way overall
         if net > 0:
             verdict, reason = "Likely TRUE", "Live news sources support this claim."
         else:
@@ -170,27 +206,27 @@ def verify(claim):
         if len(used) == 1:
             confidence = min(confidence, 0.65)
 
-    elif len(trusted_strong) >= 2 and not any_contradiction:
-        # 3. several credible outlets closely match the claim and none contradict it
+    elif len(trusted_strong) >= 2 and best_con < 0.3 and best_sup >= 0.2:
+        # 5. several credible outlets closely match the claim and none contradict it
         verdict, confidence = "Likely TRUE", 0.6
         reason = "Several credible outlets report this story and none contradict it."
         note = ("Conclusion: several credible outlets report this and none contradict it, so it is "
                 "marked REAL. This is based on coverage, so open the links to confirm.")
 
     elif used:
-        # 4. sources found but truly mixed
+        # 6. sources found but truly mixed
         verdict, confidence = "UNVERIFIED", 0.5
         reason = "Sources found, but they neither clearly support nor contradict it."
 
-    elif articles and NO_SOURCE_MEANS_FAKE:
-        # 5. searches worked, but nothing credible matches the claim
+    elif articles and NO_SOURCE_MEANS_FAKE and not looks_fresh(claim):
+        # 7. searches worked, but nothing credible matches an older claim
         verdict, confidence = "Likely FALSE", 0.55
         reason = "No fact-checker or credible news source reports this claim."
         note = ("Conclusion: no fact-checker or credible outlet reports this, so it is marked FAKE. "
                 "If it is breaking news, check again later.")
 
     else:
-        # 6. searches returned nothing at all (possible API problem)
+        # 8. nothing found at all, or the claim is too fresh to judge
         verdict, confidence = "UNVERIFIED", 0.3
         reason = "Not enough live evidence found yet. This is common for very fresh news."
 
