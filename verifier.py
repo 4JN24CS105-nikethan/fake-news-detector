@@ -96,17 +96,24 @@ def analyze_evidence(claim, articles):
 
     used, net_scores, weights = [], [], []
     for a, sim, tsim in ranked:
-        # judge the 2 article sentences closest to the claim, plus the headline itself
+        # support: the 2 article sentences closest to the claim, plus the headline
+        # contradiction: judged on the headline only (body sentences are often misread)
         sents = _sentences(a["text"]) or [a["text"]]
         s_emb = embedder.encode(sents, convert_to_tensor=True)
         s_sims = util.cos_sim(claim_emb, s_emb)[0]
         top = s_sims.argsort(descending=True)[:2].tolist()
         pairs = [(sents[i], claim) for i in top]
-        if a["title"].strip():
+        has_title = bool(a["title"].strip())
+        if has_title:
             pairs.append((a["title"], claim))
         probs = softmax(nli.predict(pairs), axis=1)
-        ent = float(probs[:, 1].max())
-        con = float(probs[:, 0].max())
+        body = probs[:-1] if has_title else probs
+        ent = float(body[:, 1].max())
+        if has_title:
+            ent = max(ent, float(probs[-1, 1]))
+            con = float(probs[-1, 0])
+        else:
+            con = float(body[:, 0].max())
 
         a.update(similarity=round(max(sim, tsim), 2), title_sim=round(tsim, 2),
                  supports=round(ent, 2), contradicts=round(con, 2))
@@ -117,7 +124,6 @@ def analyze_evidence(claim, articles):
     if not used:
         return [], 0.0
     return used, float(np.average(net_scores, weights=weights))
-
 
 def build_why(verdict, checks, used, note=None):
     """2-3 plain-language lines explaining the verdict, built only from real evidence."""
@@ -181,16 +187,15 @@ def verify(claim):
         return bool(re.search(r"live (score|updates|blog|stream)|\blive:", a["title"], re.I))
 
     best_sup = max((a["supports"] for a in used), default=0.0)
-    best_con = max((a["contradicts"] for a in used), default=0.0)
     evidence_says_true = len(used) >= 2 and net > 0.2
     strong = [a for a in used if a["similarity"] >= 0.6]
     trusted_strong = [a for a in strong if is_trusted(a["source"])]
     same_story = {a["source"].lower() for a in used if a.get("title_sim", 0) >= 0.85}
 
-    # different outlets that clearly contradict the claim (strict: high score, relevant, not a live blog)
+    # different outlets whose HEADLINE contradicts the claim (live blogs never count)
     con_sources = {a["source"].lower() for a in used
-                   if a["contradicts"] >= 0.8 and a["contradicts"] > a["supports"]
-                   and a["similarity"] >= 0.5 and not is_live_page(a)}
+                   if a["contradicts"] >= 0.6 and a["contradicts"] > a["supports"]
+                   and not is_live_page(a)}
     n_con = len(con_sources)
 
     min_net = 0.08 if len(used) >= 2 else 0.3
@@ -203,39 +208,46 @@ def verify(claim):
         reason = "Matched an existing professional fact-check."
 
     elif n_con >= 2 and best_sup < 0.3:
-        # 2. at least two different outlets clearly contradict the claim and nothing supports it
+        # 2. at least two different outlets contradict the claim and nothing supports it
         verdict, reason = "Likely FALSE", "Several live news sources contradict this claim."
-        confidence = min(0.5 + 0.1 * n_con + 0.2 * best_con, 0.9)
+        confidence = min(0.5 + 0.1 * n_con, 0.85)
 
-    elif used and best_sup >= 0.6 and best_con < 0.3:
+    elif used and best_sup >= 0.6 and n_con == 0:
         # 3. a source clearly supports the claim and none contradict it
         verdict, reason = "Likely TRUE", "A live news source clearly supports this claim."
         confidence = min(0.5 + 0.4 * best_sup, 0.9)
         if len(used) == 1:
             confidence = min(confidence, 0.75)
 
-    elif used and best_sup >= 0.5 and best_con >= 0.5:
-        # 3b. sources disagree: do not guess
+    elif used and best_sup >= 0.6 and n_con == 1:
+        # 3b. clear support, one source disagrees: still REAL, with lower confidence
+        verdict, confidence = "Likely TRUE", 0.6
+        reason = "A live news source clearly supports this claim, though one source disagrees."
+        note = ("Conclusion: a clear source supports this claim and only one headline disagrees, so it "
+                "is marked REAL with lower confidence. Open the links to check.")
+
+    elif used and best_sup >= 0.5 and n_con >= 2:
+        # 3c. real disagreement between sources: do not guess
         verdict, confidence = "UNVERIFIED", 0.4
-        reason = "Sources disagree: some support this claim and some contradict it."
+        reason = "Sources disagree: some support this claim and several contradict it."
         note = ("Conclusion: live sources disagree about this claim, so it is marked UNVERIFIED "
                 "instead of guessing. Open the links to read the sources yourself.")
 
-    elif used and net > min_net:
+    elif used and net > min_net and n_con < 2:
         # 4. live news leans towards supporting the claim
         verdict, reason = "Likely TRUE", "Live news sources support this claim."
         confidence = min(0.5 + abs(net) * 0.5, 0.95)
         if len(used) == 1:
             confidence = min(confidence, 0.65)
 
-    elif len(trusted_strong) >= 2 and best_con < 0.3 and best_sup >= 0.2:
+    elif len(trusted_strong) >= 2 and n_con == 0 and best_sup >= 0.2:
         # 5. several credible outlets closely match the claim and none contradict it
         verdict, confidence = "Likely TRUE", 0.6
         reason = "Several credible outlets report this story and none contradict it."
         note = ("Conclusion: several credible outlets report this and none contradict it, so it is "
                 "marked REAL. This is based on coverage, so open the links to confirm.")
 
-    elif len(same_story) >= 2 and best_con < 0.3:
+    elif len(same_story) >= 2 and n_con == 0:
         # 5b. several different outlets published a headline matching the claim
         verdict, confidence = "Likely TRUE", 0.7
         reason = "Several outlets published a headline matching this claim."
