@@ -416,15 +416,7 @@ with tab_check:
     st.text_area("Enter news / claim / URL", key="claim_text", height=110,
                  placeholder="e.g. Vaccines cause autism")
 
-    st.caption("Try an example:")
-    e1, e2, e3 = st.columns(3)
-    e1.button("💉 Vaccines cause autism", on_click=set_example,
-              args=("Vaccines cause autism",), use_container_width=True)
-    e2.button("📡 5G spreads coronavirus", on_click=set_example,
-              args=("5G towers spread the coronavirus",), use_container_width=True)
-    e3.button("👽 Aliens in Bengaluru", on_click=set_example,
-              args=("Aliens landed in Bengaluru today",), use_container_width=True)
-
+    
     b1, b2 = st.columns([4, 1])
     check = b1.button("🔍 Scan this claim", type="primary", use_container_width=True)
     b2.button("🗑️ Clear", on_click=clear_all, use_container_width=True)
