@@ -293,6 +293,14 @@ def verify(claim):
     def is_live_page(a):
         return bool(re.search(r"live (score|updates|blog|stream)|\blive:", a["title"], re.I))
 
+    def outlet_votes(cond):
+        """different outlets that meet a condition; trusted outlets count double"""
+        votes = {}
+        for a in used:
+            if cond(a):
+                votes[a["source"].lower()] = 2.0 if is_trusted(a["source"]) else 1.0
+        return votes
+
     claim_says_fake = bool(DEBUNK.search(claim) or NEGATION.search(claim))
     best_sup = max((a["supports"] for a in used), default=0.0)
     evidence_says_true = len(used) >= 2 and net > 0.2
@@ -301,15 +309,15 @@ def verify(claim):
     same_story = {a["source"].lower() for a in used if a.get("title_sim", 0) >= 0.85}
 
     # outlets whose headline debunks the story, and fact-checking sites among them
-    debunkers = {a["source"].lower() for a in used
-                 if a.get("debunk") and not is_live_page(a)}
+    debunkers = {a["source"].lower() for a in used if a.get("debunk") and not is_live_page(a)}
     fc_debunkers = {s for s in debunkers if is_factchecker(s)}
 
-    # different outlets whose HEADLINE contradicts the claim (live blogs never count)
-    con_sources = {a["source"].lower() for a in used
-                   if a["contradicts"] >= 0.6 and a["contradicts"] > a["supports"]
-                   and not is_live_page(a)}
-    n_con = len(con_sources)
+    # clear support / clear contradiction, counted per outlet
+    sup_votes = outlet_votes(lambda a: a["supports"] >= 0.6 and a["supports"] > a["contradicts"])
+    con_votes = outlet_votes(lambda a: a["contradicts"] >= 0.6 and a["contradicts"] > a["supports"]
+                             and not is_live_page(a))
+    n_sup, n_con = len(sup_votes), len(con_votes)
+    w_sup, w_con = sum(sup_votes.values()), sum(con_votes.values())
 
     min_net = 0.08 if len(used) >= 2 else 0.3
     note = None
@@ -328,48 +336,51 @@ def verify(claim):
         note = ("Conclusion: several sources, including fact-checkers or official warnings, describe "
                 "this as fake or debunked, so it is marked FAKE.")
 
-    elif n_con >= 2 and best_sup < 0.3:
-        # 2. at least two different outlets contradict the claim and nothing supports it
-        verdict, reason = "Likely FALSE", "Several live news sources contradict this claim."
-        confidence = min(0.5 + 0.1 * n_con, 0.85)
-
-    elif used and best_sup >= 0.6 and n_con == 0:
-        # 3. a source clearly supports the claim and none contradict it
+    elif n_sup >= 1 and n_con == 0:
+        # 2. clear support and nothing contradicts it
         verdict, reason = "Likely TRUE", "A live news source clearly supports this claim."
         confidence = min(0.5 + 0.4 * best_sup, 0.9)
         if len(used) == 1:
             confidence = min(confidence, 0.75)
 
-    elif used and best_sup >= 0.6 and n_con == 1:
-        # 3b. clear support, one source disagrees: still REAL, with lower confidence
-        verdict, confidence = "Likely TRUE", 0.6
-        reason = "A live news source clearly supports this claim, though one source disagrees."
-        note = ("Conclusion: a clear source supports this claim and only one headline disagrees, so it "
-                "is marked REAL with lower confidence. Open the links to check.")
+    elif n_con >= 2 and n_sup == 0:
+        # 3. at least two different outlets contradict the claim and none support it
+        verdict, reason = "Likely FALSE", "Several live news sources contradict this claim."
+        confidence = min(0.5 + 0.1 * n_con, 0.85)
 
-    elif used and best_sup >= 0.5 and n_con >= 2:
-        # 3c. real disagreement between sources: do not guess
-        verdict, confidence = "UNVERIFIED", 0.4
-        reason = "Sources disagree: some support this claim and several contradict it."
-        note = ("Conclusion: live sources disagree about this claim, so it is marked UNVERIFIED "
-                "instead of guessing. Open the links to read the sources yourself.")
+    elif n_sup >= 1 and n_con >= 1:
+        # 4. sources disagree: the clear majority decides, otherwise do not guess
+        counts = (f"{n_sup} outlet(s) clearly support and {n_con} clearly contradict this claim")
+        if n_sup >= 2 and w_sup >= 2 * w_con:
+            verdict, confidence = "Likely TRUE", min(0.45 + 0.08 * n_sup, 0.8)
+            reason = "Most live news sources support this claim, though some disagree."
+            note = f"Conclusion: {counts}, so the majority view decides: marked REAL with lower confidence."
+        elif n_con >= 2 and w_con >= 2 * w_sup:
+            verdict, confidence = "Likely FALSE", min(0.45 + 0.08 * n_con, 0.8)
+            reason = "Most live news sources contradict this claim, though some support it."
+            note = f"Conclusion: {counts}, so the majority view decides: marked FAKE with lower confidence."
+        else:
+            verdict, confidence = "UNVERIFIED", 0.4
+            reason = "Sources disagree and there is no clear majority."
+            note = (f"Conclusion: {counts}, with no clear majority, so it is marked UNVERIFIED "
+                    "instead of guessing. Open the links to read the sources yourself.")
 
     elif used and net > min_net and n_con < 2:
-        # 4. live news leans towards supporting the claim
+        # 5. live news leans towards supporting the claim
         verdict, reason = "Likely TRUE", "Live news sources support this claim."
         confidence = min(0.5 + abs(net) * 0.5, 0.95)
         if len(used) == 1:
             confidence = min(confidence, 0.65)
 
     elif len(trusted_strong) >= 2 and n_con == 0 and best_sup >= 0.2:
-        # 5. several credible outlets closely match the claim and none contradict it
+        # 6. several credible outlets closely match the claim and none contradict it
         verdict, confidence = "Likely TRUE", 0.6
         reason = "Several credible outlets report this story and none contradict it."
         note = ("Conclusion: several credible outlets report this and none contradict it, so it is "
                 "marked REAL. This is based on coverage, so open the links to confirm.")
 
     elif len(same_story) >= 2 and n_con == 0:
-        # 5b. several different outlets published a headline matching the claim
+        # 7. several different outlets published a headline matching the claim
         verdict, confidence = "Likely TRUE", 0.7
         reason = "Several outlets published a headline matching this claim."
         note = ("Conclusion: several news outlets published a headline matching this claim and none "
@@ -377,19 +388,19 @@ def verify(claim):
                 "to confirm.")
 
     elif used:
-        # 6. sources found but mixed or weak
+        # 8. sources found but mixed or weak
         verdict, confidence = "UNVERIFIED", 0.5
         reason = "Sources found, but they neither clearly support nor contradict it."
 
     elif articles and NO_SOURCE_MEANS_FAKE and not looks_fresh(claim):
-        # 7. searches worked, but nothing credible matches an older claim
+        # 9. searches worked, but nothing credible matches an older claim
         verdict, confidence = "Likely FALSE", 0.55
         reason = "No fact-checker or credible news source reports this claim."
         note = ("Conclusion: no fact-checker or credible outlet reports this, so it is marked FAKE. "
                 "If it is breaking news, check again later.")
 
     else:
-        # 8. nothing found at all, or the claim is too fresh to judge
+        # 10. nothing found at all, or the claim is too fresh to judge
         verdict, confidence = "UNVERIFIED", 0.3
         reason = "Not enough live evidence found yet. This is common for very fresh news."
 
