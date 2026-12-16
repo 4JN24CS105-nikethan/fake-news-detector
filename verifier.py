@@ -351,11 +351,11 @@ def verify(claim):
     elif n_sup >= 1 and n_con >= 1:
         # 4. sources disagree: the clear majority decides, otherwise do not guess
         counts = (f"{n_sup} outlet(s) clearly support and {n_con} clearly contradict this claim")
-        if n_sup >= 2 and w_sup >= 2 * w_con:
+        if n_sup >= 2 and n_sup >= 2 * n_con:
             verdict, confidence = "Likely TRUE", min(0.45 + 0.08 * n_sup, 0.8)
             reason = "Most live news sources support this claim, though some disagree."
             note = f"Conclusion: {counts}, so the majority view decides: marked REAL with lower confidence."
-        elif n_con >= 2 and w_con >= 2 * w_sup:
+        elif n_con >= 2 and n_con >= 2 * n_sup:
             verdict, confidence = "Likely FALSE", min(0.45 + 0.08 * n_con, 0.8)
             reason = "Most live news sources contradict this claim, though some support it."
             note = f"Conclusion: {counts}, so the majority view decides: marked FAKE with lower confidence."
