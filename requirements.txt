@@ -6,6 +6,7 @@ scikit-learn==1.9.1
 joblib
 requests
 trafilatura
+lxml_html_clean
 sentence-transformers
 python-dotenv
 scipy
